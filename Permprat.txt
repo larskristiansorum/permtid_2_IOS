@@ -1,0 +1,2472 @@
+// MARK: - PROJECT SETUP INSTRUCTIONS
+/*
+ 1. Create new Xcode project:
+    - Open Xcode
+    - File → New → Project
+    - Choose "iOS App"
+    - Product Name: "ParentConnect"
+    - Interface: SwiftUI
+    - Language: Swift
+    
+ 2. Install Supabase Swift SDK:
+    - File → Add Package Dependencies
+    - Add: https://github.com/supabase/supabase-swift
+    - Select latest version
+    
+ 3. Add required capabilities:
+    - Signing & Capabilities → + Capability
+    - Add: Push Notifications
+    - Add: Background Modes (check "Remote notifications")
+    
+ 4. Update Info.plist with location & photo permissions:
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>We need your location to find nearby parents on parental leave</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>We need your location to find nearby parents on parental leave</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Upload photos to your profile</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Take photos for your profile</string>
+*/
+
+// MARK: - SUPABASE DATABASE SCHEMA
+
+/*
+ Run these SQL commands in your Supabase SQL Editor:
+
+-- Enable UUID extension
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Enable PostGIS for location
+CREATE EXTENSION IF NOT EXISTS postgis;
+
+-- Users Table
+CREATE TABLE profiles (
+    id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    email TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    bio TEXT,
+    gender TEXT CHECK (gender IN ('male', 'female', 'non-binary', 'prefer-not-to-say')),
+    child_age INTEGER,
+    child_gender TEXT CHECK (child_gender IN ('boy', 'girl', 'prefer-not-to-answer')),
+    location GEOGRAPHY(POINT, 4326),
+    search_radius INTEGER DEFAULT 10, -- in kilometers
+    radius_enabled BOOLEAN DEFAULT true,
+    instagram_handle TEXT,
+    linkedin_url TEXT,
+    discord_username TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Profile Photos Table
+CREATE TABLE profile_photos (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    photo_url TEXT NOT NULL,
+    photo_order INTEGER NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(user_id, photo_order),
+    CHECK (photo_order BETWEEN 1 AND 5)
+);
+
+-- Interests Table
+CREATE TABLE interests (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name TEXT UNIQUE NOT NULL,
+    category TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- User Interests (Junction Table)
+CREATE TABLE user_interests (
+    user_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    interest_id UUID REFERENCES interests(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (user_id, interest_id)
+);
+
+-- Matches/Handshakes Table
+CREATE TABLE matches (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user1_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    user2_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    user1_liked BOOLEAN DEFAULT false,
+    user2_liked BOOLEAN DEFAULT false,
+    matched BOOLEAN DEFAULT false,
+    matched_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(user1_id, user2_id),
+    CHECK (user1_id < user2_id) -- Ensures only one row per pair
+);
+
+-- Messages Table
+CREATE TABLE messages (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    match_id UUID REFERENCES matches(id) ON DELETE CASCADE,
+    sender_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    read BOOLEAN DEFAULT false,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Activities Placeholder Table (for future feature)
+CREATE TABLE activities (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    match_id UUID REFERENCES matches(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT,
+    scheduled_at TIMESTAMPTZ,
+    location_name TEXT,
+    created_by UUID REFERENCES profiles(id),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Reported Users Table (for moderation)
+CREATE TABLE reported_users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    reporter_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    reported_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Blocked Users Table
+CREATE TABLE blocked_users (
+    blocker_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    blocked_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (blocker_id, blocked_id)
+);
+
+-- GDPR Data Export Requests
+CREATE TABLE data_export_requests (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed')),
+    export_url TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+
+-- Indexes for Performance
+CREATE INDEX idx_profiles_location ON profiles USING GIST(location);
+CREATE INDEX idx_profiles_gender ON profiles(gender);
+CREATE INDEX idx_matches_users ON matches(user1_id, user2_id);
+CREATE INDEX idx_matches_matched ON matches(matched) WHERE matched = true;
+CREATE INDEX idx_messages_match ON messages(match_id, created_at DESC);
+CREATE INDEX idx_user_interests_user ON user_interests(user_id);
+
+-- Enable Row Level Security
+ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE profile_photos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_interests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE matches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE blocked_users ENABLE ROW LEVEL SECURITY;
+
+-- RLS Policies for Profiles
+CREATE POLICY "Users can view profiles within radius or no radius"
+    ON profiles FOR SELECT
+    USING (
+        radius_enabled = false OR
+        ST_DWithin(
+            location::geography,
+            (SELECT location FROM profiles WHERE id = auth.uid())::geography,
+            search_radius * 1000
+        )
+    );
+
+CREATE POLICY "Users can update own profile"
+    ON profiles FOR UPDATE
+    USING (auth.uid() = id);
+
+CREATE POLICY "Users can insert own profile"
+    ON profiles FOR INSERT
+    WITH CHECK (auth.uid() = id);
+
+-- RLS Policies for Photos
+CREATE POLICY "Users can manage own photos"
+    ON profile_photos FOR ALL
+    USING (auth.uid() = user_id);
+
+CREATE POLICY "Everyone can view photos"
+    ON profile_photos FOR SELECT
+    USING (true);
+
+-- RLS Policies for Matches
+CREATE POLICY "Users can view their matches"
+    ON matches FOR SELECT
+    USING (auth.uid() = user1_id OR auth.uid() = user2_id);
+
+CREATE POLICY "Users can create matches"
+    ON matches FOR INSERT
+    WITH CHECK (auth.uid() = user1_id OR auth.uid() = user2_id);
+
+CREATE POLICY "Users can update their matches"
+    ON matches FOR UPDATE
+    USING (auth.uid() = user1_id OR auth.uid() = user2_id);
+
+-- RLS Policies for Messages
+CREATE POLICY "Users can view messages in their matches"
+    ON messages FOR SELECT
+    USING (
+        EXISTS (
+            SELECT 1 FROM matches 
+            WHERE id = messages.match_id 
+            AND (user1_id = auth.uid() OR user2_id = auth.uid())
+            AND matched = true
+        )
+    );
+
+CREATE POLICY "Users can send messages in their matches"
+    ON messages FOR INSERT
+    WITH CHECK (
+        auth.uid() = sender_id AND
+        EXISTS (
+            SELECT 1 FROM matches 
+            WHERE id = match_id 
+            AND (user1_id = auth.uid() OR user2_id = auth.uid())
+            AND matched = true
+        )
+    );
+
+-- Function to update updated_at timestamp
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+CREATE TRIGGER update_profiles_updated_at BEFORE UPDATE ON profiles
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- Function to handle match creation
+CREATE OR REPLACE FUNCTION handle_match()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.user1_liked = true AND NEW.user2_liked = true THEN
+        NEW.matched = true;
+        NEW.matched_at = NOW();
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER check_match BEFORE UPDATE ON matches
+    FOR EACH ROW EXECUTE FUNCTION handle_match();
+
+-- Storage Buckets Setup (Run in Supabase Dashboard > Storage)
+-- Create bucket: "profile-photos" with public access
+-- Create bucket: "user-data-exports" with private access
+
+-- Insert Default Interests
+INSERT INTO interests (name, category) VALUES
+    ('Hiking', 'Outdoor'),
+    ('Playground visits', 'Outdoor'),
+    ('Nature walks', 'Outdoor'),
+    ('Picnics', 'Outdoor'),
+    ('Swimming', 'Outdoor'),
+    ('Coffee meetups', 'Social'),
+    ('Playdates', 'Social'),
+    ('Book club', 'Social'),
+    ('Parent support groups', 'Social'),
+    ('Baby yoga', 'Fitness'),
+    ('Stroller workouts', 'Fitness'),
+    ('Postnatal fitness', 'Fitness'),
+    ('Crafts', 'Creative'),
+    ('Music classes', 'Creative'),
+    ('Baby signing', 'Educational'),
+    ('Story time', 'Educational'),
+    ('Sensory play', 'Educational'),
+    ('Cooking together', 'Food'),
+    ('Baking', 'Food'),
+    ('Photography', 'Hobbies');
+
+-- Enable Realtime for Messages
+ALTER PUBLICATION supabase_realtime ADD TABLE messages;
+ALTER PUBLICATION supabase_realtime ADD TABLE matches;
+
+*/
+
+// MARK: - Swift Code
+
+import SwiftUI
+import Supabase
+import CoreLocation
+import UserNotifications
+
+// MARK: - Configuration
+class SupabaseManager {
+    static let shared = SupabaseManager()
+    
+    let client: SupabaseClient
+    
+    private init() {
+        // TODO: Replace with your Supabase URL and anon key
+        client = SupabaseClient(
+            supabaseURL: URL(string: "YOUR_SUPABASE_URL")!,
+            supabaseKey: "YOUR_SUPABASE_ANON_KEY"
+        )
+    }
+}
+
+// MARK: - Models
+struct UserProfile: Codable, Identifiable {
+    let id: UUID
+    var email: String
+    var displayName: String
+    var bio: String?
+    var gender: Gender
+    var childAge: Int?
+    var childGender: ChildGender?
+    var location: LocationPoint?
+    var searchRadius: Int
+    var radiusEnabled: Bool
+    var instagramHandle: String?
+    var linkedinUrl: String?
+    var discordUsername: String?
+    var createdAt: Date?
+    var updatedAt: Date?
+    
+    enum CodingKeys: String, CodingKey {
+        case id, email, bio, gender, location
+        case displayName = "display_name"
+        case childAge = "child_age"
+        case childGender = "child_gender"
+        case searchRadius = "search_radius"
+        case radiusEnabled = "radius_enabled"
+        case instagramHandle = "instagram_handle"
+        case linkedinUrl = "linkedin_url"
+        case discordUsername = "discord_username"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+enum Gender: String, Codable, CaseIterable {
+    case male = "male"
+    case female = "female"
+    case nonBinary = "non-binary"
+    case preferNotToSay = "prefer-not-to-say"
+    
+    var displayName: String {
+        switch self {
+        case .male: return "Male"
+        case .female: return "Female"
+        case .nonBinary: return "Non-binary"
+        case .preferNotToSay: return "Prefer not to say"
+        }
+    }
+}
+
+enum ChildGender: String, Codable, CaseIterable {
+    case boy = "boy"
+    case girl = "girl"
+    case preferNotToAnswer = "prefer-not-to-answer"
+    
+    var displayName: String {
+        switch self {
+        case .boy: return "Boy"
+        case .girl: return "Girl"
+        case .preferNotToAnswer: return "Prefer not to answer"
+        }
+    }
+}
+
+struct LocationPoint: Codable {
+    let latitude: Double
+    let longitude: Double
+}
+
+struct ProfilePhoto: Codable, Identifiable {
+    let id: UUID
+    let userId: UUID
+    let photoUrl: String
+    let photoOrder: Int
+    
+    enum CodingKeys: String, CodingKey {
+        case id
+        case userId = "user_id"
+        case photoUrl = "photo_url"
+        case photoOrder = "photo_order"
+    }
+}
+
+struct Interest: Codable, Identifiable, Hashable {
+    let id: UUID
+    let name: String
+    let category: String
+}
+
+struct Match: Codable, Identifiable {
+    let id: UUID
+    let user1Id: UUID
+    let user2Id: UUID
+    var user1Liked: Bool
+    var user2Liked: Bool
+    var matched: Bool
+    var matchedAt: Date?
+    
+    enum CodingKeys: String, CodingKey {
+        case id
+        case user1Id = "user1_id"
+        case user2Id = "user2_id"
+        case user1Liked = "user1_liked"
+        case user2Liked = "user2_liked"
+        case matched
+        case matchedAt = "matched_at"
+    }
+}
+
+struct Message: Codable, Identifiable {
+    let id: UUID
+    let matchId: UUID
+    let senderId: UUID
+    let content: String
+    var read: Bool
+    let createdAt: Date
+    
+    enum CodingKeys: String, CodingKey {
+        case id
+        case matchId = "match_id"
+        case senderId = "sender_id"
+        case content
+        case read
+        case createdAt = "created_at"
+    }
+}
+
+// MARK: - Theme Colors
+extension Color {
+    static let mintGreen = Color(red: 0.64, green: 0.87, blue: 0.78) // Mint green (#A3DEC7)
+    static let darkMintGreen = Color(red: 0.28, green: 0.52, blue: 0.44) // Dark mint green
+    static let backgroundLight = Color.white
+    static let backgroundDark = Color(red: 0.11, green: 0.11, blue: 0.12)
+}
+
+// MARK: - App Entry Point
+@main
+struct ParentConnectApp: App {
+    @StateObject private var appState = AppState()
+    
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environmentObject(appState)
+                .preferredColorScheme(appState.isDarkMode ? .dark : .light)
+        }
+    }
+}
+
+// MARK: - App State
+class AppState: ObservableObject {
+    @Published var isAuthenticated = false
+    @Published var currentUser: UserProfile?
+    @Published var hasCompletedOnboarding = false
+    @Published var isDarkMode = false
+    @Published var locationPermissionGranted = false
+    @Published var notificationPermissionGranted = false
+    
+    init() {
+        checkAuthStatus()
+    }
+    
+    func checkAuthStatus() {
+        Task {
+            do {
+                let session = try await SupabaseManager.shared.client.auth.session
+                await MainActor.run {
+                    self.isAuthenticated = session.user != nil
+                }
+            } catch {
+                await MainActor.run {
+                    self.isAuthenticated = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Content View
+struct ContentView: View {
+    @EnvironmentObject var appState: AppState
+    
+    var body: some View {
+        Group {
+            if !appState.locationPermissionGranted || !appState.notificationPermissionGranted {
+                PermissionsView()
+            } else if !appState.isAuthenticated {
+                AuthView()
+            } else if !appState.hasCompletedOnboarding {
+                OnboardingView()
+            } else {
+                MainTabView()
+            }
+        }
+    }
+}
+
+// MARK: - Permissions View
+struct PermissionsView: View {
+    @EnvironmentObject var appState: AppState
+    @StateObject private var locationManager = LocationManager()
+    
+    var body: some View {
+        ZStack {
+            Color.mintGreen.ignoresSafeArea()
+            
+            VStack(spacing: 30) {
+                Image(systemName: "location.circle.fill")
+                    .font(.system(size: 80))
+                    .foregroundColor(.white)
+                
+                Text("Welcome to ParentConnect")
+                    .font(.largeTitle)
+                    .fontWeight(.bold)
+                    .foregroundColor(.white)
+                
+                Text("We need a few permissions to help you connect with other parents nearby")
+                    .font(.body)
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(.horizontal, 40)
+                
+                VStack(spacing: 20) {
+                    PermissionCard(
+                        icon: "location.fill",
+                        title: "Location",
+                        description: "Find parents near you",
+                        granted: appState.locationPermissionGranted
+                    )
+                    
+                    PermissionCard(
+                        icon: "bell.fill",
+                        title: "Notifications",
+                        description: "Get notified about matches and messages",
+                        granted: appState.notificationPermissionGranted
+                    )
+                }
+                .padding(.horizontal, 30)
+                
+                Button(action: {
+                    requestPermissions()
+                }) {
+                    Text("Grant Permissions")
+                        .font(.headline)
+                        .foregroundColor(.mintGreen)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(Color.white)
+                        .cornerRadius(15)
+                }
+                .padding(.horizontal, 30)
+                .padding(.top, 20)
+            }
+        }
+        .onAppear {
+            checkPermissions()
+        }
+    }
+    
+    func checkPermissions() {
+        locationManager.checkPermission { granted in
+            appState.locationPermissionGranted = granted
+        }
+        
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            DispatchQueue.main.async {
+                appState.notificationPermissionGranted = settings.authorizationStatus == .authorized
+            }
+        }
+    }
+    
+    func requestPermissions() {
+        if !appState.locationPermissionGranted {
+            locationManager.requestPermission { granted in
+                appState.locationPermissionGranted = granted
+            }
+        }
+        
+        if !appState.notificationPermissionGranted {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
+                DispatchQueue.main.async {
+                    appState.notificationPermissionGranted = granted
+                    if granted {
+                        UIApplication.shared.registerForRemoteNotifications()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PermissionCard: View {
+    let icon: String
+    let title: String
+    let description: String
+    let granted: Bool
+    
+    var body: some View {
+        HStack(spacing: 15) {
+            Image(systemName: icon)
+                .font(.title2)
+                .foregroundColor(.white)
+                .frame(width: 50, height: 50)
+                .background(Color.white.opacity(0.2))
+                .cornerRadius(10)
+            
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundColor(.white)
+                Text(description)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.8))
+            }
+            
+            Spacer()
+            
+            if granted {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                    .font(.title2)
+            }
+        }
+        .padding()
+        .background(Color.white.opacity(0.15))
+        .cornerRadius(15)
+    }
+}
+
+// MARK: - Location Manager
+class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    @Published var location: CLLocation?
+    private var permissionCompletion: ((Bool) -> Void)?
+    
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+    }
+    
+    func requestPermission(completion: @escaping (Bool) -> Void) {
+        self.permissionCompletion = completion
+        manager.requestWhenInUseAuthorization()
+    }
+    
+    func checkPermission(completion: @escaping (Bool) -> Void) {
+        let status = manager.authorizationStatus
+        completion(status == .authorizedWhenInUse || status == .authorizedAlways)
+    }
+    
+    func startUpdating() {
+        manager.startUpdatingLocation()
+    }
+    
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let granted = manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways
+        permissionCompletion?(granted)
+        if granted {
+            startUpdating()
+        }
+    }
+    
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        location = locations.first
+    }
+}
+
+// MARK: - Auth View
+struct AuthView: View {
+    @EnvironmentObject var appState: AppState
+    @State private var email = ""
+    @State private var password = ""
+    @State private var isLogin = true
+    @State private var showError = false
+    @State private var errorMessage = ""
+    @State private var isLoading = false
+    
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                gradient: Gradient(colors: [Color.mintGreen, Color.darkMintGreen]),
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+            
+            VStack(spacing: 30) {
+                Spacer()
+                
+                VStack(spacing: 10) {
+                    Image(systemName: "hands.sparkles.fill")
+                        .font(.system(size: 80))
+                        .foregroundColor(.white)
+                    
+                    Text("ParentConnect")
+                        .font(.largeTitle)
+                        .fontWeight(.bold)
+                        .foregroundColor(.white)
+                    
+                    Text("Connect with parents on parental leave")
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                
+                VStack(spacing: 20) {
+                    TextField("Email", text: $email)
+                        .textContentType(.emailAddress)
+                        .autocapitalization(.none)
+                        .keyboardType(.emailAddress)
+                        .padding()
+                        .background(Color.white)
+                        .cornerRadius(10)
+                    
+                    SecureField("Password", text: $password)
+                        .textContentType(isLogin ? .password : .newPassword)
+                        .padding()
+                        .background(Color.white)
+                        .cornerRadius(10)
+                    
+                    Button(action: authenticate) {
+                        if isLoading {
+                            ProgressView()
+                                .tint(.mintGreen)
+                        } else {
+                            Text(isLogin ? "Sign In" : "Sign Up")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.white)
+                    .foregroundColor(.mintGreen)
+                    .cornerRadius(10)
+                    .disabled(isLoading)
+                    
+                    Button(action: { isLogin.toggle() }) {
+                        Text(isLogin ? "Don't have an account? Sign Up" : "Already have an account? Sign In")
+                            .foregroundColor(.white)
+                            .underline()
+                    }
+                }
+                .padding(.horizontal, 30)
+                
+                Spacer()
+            }
+        }
+        .alert("Error", isPresented: $showError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage)
+        }
+    }
+    
+    func authenticate() {
+        isLoading = true
+        Task {
+            do {
+                if isLogin {
+                    try await SupabaseManager.shared.client.auth.signIn(
+                        email: email,
+                        password: password
+                    )
+                } else {
+                    try await SupabaseManager.shared.client.auth.signUp(
+                        email: email,
+                        password: password
+                    )
+                }
+                await MainActor.run {
+                    appState.isAuthenticated = true
+                    isLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    errorMessage = error.localizedDescription
+                    showError = true
+                    isLoading = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Onboarding View
+struct OnboardingView: View {
+    @EnvironmentObject var appState: AppState
+    @State private var currentStep = 0
+    @State private var profile = OnboardingProfile()
+    @State private var selectedInterests: Set<Interest> = []
+    @State private var availableInterests: [Interest] = []
+    @State private var isLoading = false
+    
+    var body: some View {
+        VStack {
+            ProgressView(value: Double(currentStep), total: 5)
+                .tint(.mintGreen)
+                .padding()
+            
+            TabView(selection: $currentStep) {
+                BasicInfoStep(profile: $profile)
+                    .tag(0)
+                
+                ChildInfoStep(profile: $profile)
+                    .tag(1)
+                
+                PhotosStep(profile: $profile)
+                    .tag(2)
+                
+                InterestsStep(selectedInterests: $selectedInterests, availableInterests: availableInterests)
+                    .tag(3)
+                
+                PreferencesStep(profile: $profile)
+                    .tag(4)
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            
+            HStack {
+                if currentStep > 0 {
+                    Button("Back") {
+                        withAnimation {
+                            currentStep -= 1
+                        }
+                    }
+                    .padding()
+                }
+                
+                Spacer()
+                
+                Button(currentStep == 4 ? "Complete" : "Next") {
+                    if currentStep == 4 {
+                        completeOnboarding()
+                    } else {
+                        withAnimation {
+                            currentStep += 1
+                        }
+                    }
+                }
+                .padding()
+                .background(Color.mintGreen)
+                .foregroundColor(.white)
+                .cornerRadius(10)
+                .disabled(isLoading)
+            }
+            .padding()
+        }
+        .onAppear {
+            loadInterests()
+        }
+    }
+    
+    func loadInterests() {
+        Task {
+            do {
+                let response: [Interest] = try await SupabaseManager.shared.client
+                    .from("interests")
+                    .select()
+                    .execute()
+                    .value
+                
+                await MainActor.run {
+                    availableInterests = response
+                }
+            } catch {
+                print("Error loading interests: \(error)")
+            }
+        }
+    }
+    
+    func completeOnboarding() {
+        isLoading = true
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                
+                // Create profile
+                let newProfile = UserProfile(
+                    id: user.id,
+                    email: user.email ?? "",
+                    displayName: profile.displayName,
+                    bio: profile.bio,
+                    gender: profile.gender!,
+                    childAge: profile.childAge,
+                    childGender: profile.childGender,
+                    location: profile.location,
+                    searchRadius: profile.searchRadius,
+                    radiusEnabled: profile.radiusEnabled,
+                    instagramHandle: profile.instagramHandle,
+                    linkedinUrl: profile.linkedinUrl,
+                    discordUsername: profile.discordUsername
+                )
+                
+                try await SupabaseManager.shared.client
+                    .from("profiles")
+                    .insert(newProfile)
+                    .execute()
+                
+                // Save interests
+                for (index, interest) in selectedInterests.enumerated() {
+                    let userInterest: [String: Any] = [
+                        "user_id": user.id.uuidString,
+                        "interest_id": interest.id.uuidString
+                    ]
+                    try await SupabaseManager.shared.client
+                        .from("user_interests")
+                        .insert(userInterest)
+                        .execute()
+                }
+                
+                // Upload photos if any
+                // TODO: Implement photo upload to Supabase Storage
+                
+                await MainActor.run {
+                    appState.hasCompletedOnboarding = true
+                    appState.currentUser = newProfile
+                    isLoading = false
+                }
+            } catch {
+                print("Error completing onboarding: \(error)")
+                await MainActor.run {
+                    isLoading = false
+                }
+            }
+        }
+    }
+}
+
+struct OnboardingProfile {
+    var displayName = ""
+    var bio = ""
+    var gender: Gender?
+    var childAge: Int?
+    var childGender: ChildGender?
+    var location: LocationPoint?
+    var searchRadius = 10
+    var radiusEnabled = true
+    var instagramHandle = ""
+    var linkedinUrl = ""
+    var discordUsername = ""
+    var photos: [UIImage] = []
+}
+
+// MARK: - Onboarding Steps
+struct BasicInfoStep: View {
+    @Binding var profile: OnboardingProfile
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Tell us about yourself")
+                    .font(.title)
+                    .fontWeight(.bold)
+                    .padding(.top)
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Display Name")
+                        .font(.headline)
+                    TextField("Your name", text: $profile.displayName)
+                        .textFieldStyle(.roundedBorder)
+                }
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Bio")
+                        .font(.headline)
+                    TextEditor(text: $profile.bio)
+                        .frame(height: 100)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.3)))
+                }
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Your Gender")
+                        .font(.headline)
+                    Picker("Gender", selection: $profile.gender) {
+                        Text("Select").tag(nil as Gender?)
+                        ForEach(Gender.allCases, id: \.self) { gender in
+                            Text(gender.displayName).tag(gender as Gender?)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                
+                Spacer()
+            }
+            .padding()
+        }
+    }
+}
+
+struct ChildInfoStep: View {
+    @Binding var profile: OnboardingProfile
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("About your child")
+                    .font(.title)
+                    .fontWeight(.bold)
+                    .padding(.top)
+                
+                Text("We only collect minimal information about your child for matching purposes. Photos should only be of adults.")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Child's Age (months)")
+                        .font(.headline)
+                    TextField("Age in months", value: $profile.childAge, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numberPad)
+                }
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Child's Gender")
+                        .font(.headline)
+                    Picker("Child Gender", selection: $profile.childGender) {
+                        Text("Select").tag(nil as ChildGender?)
+                        ForEach(ChildGender.allCases, id: \.self) { gender in
+                            Text(gender.displayName).tag(gender as ChildGender?)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                
+                Spacer()
+            }
+            .padding()
+        }
+    }
+}
+
+struct PhotosStep: View {
+    @Binding var profile: OnboardingProfile
+    @State private var showImagePicker = false
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Add your photos")
+                    .font(.title)
+                    .fontWeight(.bold)
+                    .padding(.top)
+                
+                Text("Add up to 5 photos of yourself. Photos of children are not allowed.")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 15) {
+                    ForEach(0..<5, id: \.self) { index in
+                        if index < profile.photos.count {
+                            Image(uiImage: profile.photos[index])
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 100, height: 100)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        } else {
+                            Button(action: { showImagePicker = true }) {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.gray.opacity(0.2))
+                                    .frame(width: 100, height: 100)
+                                    .overlay(
+                                        Image(systemName: "plus")
+                                            .font(.title)
+                                            .foregroundColor(.gray)
+                                    )
+                            }
+                        }
+                    }
+                }
+                
+                Spacer()
+            }
+            .padding()
+        }
+        .sheet(isPresented: $showImagePicker) {
+            ImagePicker(images: $profile.photos)
+        }
+    }
+}
+
+struct InterestsStep: View {
+    @Binding var selectedInterests: Set<Interest>
+    let availableInterests: [Interest]
+    
+    var groupedInterests: [String: [Interest]] {
+        Dictionary(grouping: availableInterests, by: { $0.category })
+    }
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Select 5 interests")
+                    .font(.title)
+                    .fontWeight(.bold)
+                    .padding(.top)
+                
+                Text("Choose activities you enjoy. Selected: \(selectedInterests.count)/5")
+                    .font(.caption)
+                    .foregroundColor(selectedInterests.count == 5 ? .green : .gray)
+                
+                ForEach(groupedInterests.keys.sorted(), id: \.self) { category in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(category)
+                            .font(.headline)
+                            .foregroundColor(.mintGreen)
+                        
+                        FlowLayout(spacing: 10) {
+                            ForEach(groupedInterests[category] ?? [], id: \.id) { interest in
+                                InterestChip(
+                                    interest: interest,
+                                    isSelected: selectedInterests.contains(interest),
+                                    action: {
+                                        if selectedInterests.contains(interest) {
+                                            selectedInterests.remove(interest)
+                                        } else if selectedInterests.count < 5 {
+                                            selectedInterests.insert(interest)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                
+                Spacer()
+            }
+            .padding()
+        }
+    }
+}
+
+struct InterestChip: View {
+    let interest: Interest
+    let isSelected: Bool
+    let action: () -> Void
+    
+    var body: some View {
+        Button(action: action) {
+            Text(interest.name)
+                .font(.subheadline)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 8)
+                .background(isSelected ? Color.mintGreen : Color.gray.opacity(0.2))
+                .foregroundColor(isSelected ? .white : .primary)
+                .cornerRadius(20)
+        }
+    }
+}
+
+struct PreferencesStep: View {
+    @Binding var profile: OnboardingProfile
+    @StateObject private var locationManager = LocationManager()
+    
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Set your preferences")
+                    .font(.title)
+                    .fontWeight(.bold)
+                    .padding(.top)
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Enable search radius", isOn: $profile.radiusEnabled)
+                    
+                    if profile.radiusEnabled {
+                        Text("Search radius: \(profile.searchRadius) km")
+                            .font(.subheadline)
+                        Slider(value: Binding(
+                            get: { Double(profile.searchRadius) },
+                            set: { profile.searchRadius = Int($0) }
+                        ), in: 1...100, step: 1)
+                        .tint(.mintGreen)
+                    }
+                }
+                
+                Divider()
+                
+                Text("Social Links (Optional)")
+                    .font(.headline)
+                
+                VStack(spacing: 15) {
+                    HStack {
+                        Image(systemName: "camera.fill")
+                        TextField("Instagram handle", text: $profile.instagramHandle)
+                            .textFieldStyle(.roundedBorder)
+                            .autocapitalization(.none)
+                    }
+                    
+                    HStack {
+                        Image(systemName: "briefcase.fill")
+                        TextField("LinkedIn URL", text: $profile.linkedinUrl)
+                            .textFieldStyle(.roundedBorder)
+                            .autocapitalization(.none)
+                    }
+                    
+                    HStack {
+                        Image(systemName: "message.fill")
+                        TextField("Discord username", text: $profile.discordUsername)
+                            .textFieldStyle(.roundedBorder)
+                            .autocapitalization(.none)
+                    }
+                }
+                
+                Spacer()
+            }
+            .padding()
+        }
+        .onAppear {
+            locationManager.startUpdating()
+        }
+        .onChange(of: locationManager.location) { oldValue, newValue in
+            if let location = newValue {
+                profile.location = LocationPoint(
+                    latitude: location.coordinate.latitude,
+                    longitude: location.coordinate.longitude
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Main Tab View
+struct MainTabView: View {
+    @State private var selectedTab = 0
+    
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            DiscoverView()
+                .tabItem {
+                    Label("Discover", systemImage: "person.2.fill")
+                }
+                .tag(0)
+            
+            MatchesView()
+                .tabItem {
+                    Label("Matches", systemImage: "heart.fill")
+                }
+                .tag(1)
+            
+            // Placeholder for future activities feature
+            ActivitiesPlaceholderView()
+                .tabItem {
+                    Label("Activities", systemImage: "calendar")
+                }
+                .tag(2)
+            
+            ProfileView()
+                .tabItem {
+                    Label("Profile", systemImage: "person.fill")
+                }
+                .tag(3)
+        }
+        .tint(.mintGreen)
+    }
+}
+
+// MARK: - Discover View
+struct DiscoverView: View {
+    @StateObject private var viewModel = DiscoverViewModel()
+    
+    var body: some View {
+        NavigationView {
+            ZStack {
+                Color.backgroundLight.ignoresSafeArea()
+                
+                if viewModel.isLoading {
+                    ProgressView()
+                        .tint(.mintGreen)
+                } else if let currentProfile = viewModel.currentProfile {
+                    VStack {
+                        ZStack {
+                            ForEach(Array(viewModel.profiles.enumerated()), id: \.element.id) { index, profile in
+                                if index == viewModel.currentIndex {
+                                    ProfileCard(profile: profile)
+                                        .offset(x: viewModel.dragOffset.width, y: viewModel.dragOffset.height)
+                                        .rotationEffect(.degrees(Double(viewModel.dragOffset.width) / 20))
+                                        .gesture(
+                                            DragGesture()
+                                                .onChanged { value in
+                                                    viewModel.dragOffset = value.translation
+                                                }
+                                                .onEnded { value in
+                                                    viewModel.handleSwipe(value.translation.width)
+                                                }
+                                        )
+                                }
+                            }
+                        }
+                        .padding()
+                        
+                        HStack(spacing: 40) {
+                            Button(action: { viewModel.pass() }) {
+                                Image(systemName: "xmark")
+                                    .font(.title)
+                                    .foregroundColor(.red)
+                                    .frame(width: 60, height: 60)
+                                    .background(Color.white)
+                                    .clipShape(Circle())
+                                    .shadow(radius: 5)
+                            }
+                            
+                            Button(action: { viewModel.like() }) {
+                                Image(systemName: "heart.fill")
+                                    .font(.title)
+                                    .foregroundColor(.mintGreen)
+                                    .frame(width: 60, height: 60)
+                                    .background(Color.white)
+                                    .clipShape(Circle())
+                                    .shadow(radius: 5)
+                            }
+                        }
+                        .padding(.bottom, 30)
+                    }
+                } else {
+                    VStack(spacing: 20) {
+                        Image(systemName: "person.2.slash")
+                            .font(.system(size: 60))
+                            .foregroundColor(.gray)
+                        Text("No more profiles nearby")
+                            .font(.title3)
+                            .foregroundColor(.gray)
+                        Text("Try increasing your search radius")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
+                }
+            }
+            .navigationTitle("Discover")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .onAppear {
+            viewModel.loadProfiles()
+        }
+    }
+}
+
+class DiscoverViewModel: ObservableObject {
+    @Published var profiles: [UserProfile] = []
+    @Published var currentIndex = 0
+    @Published var dragOffset: CGSize = .zero
+    @Published var isLoading = false
+    
+    var currentProfile: UserProfile? {
+        guard currentIndex < profiles.count else { return nil }
+        return profiles[currentIndex]
+    }
+    
+    func loadProfiles() {
+        isLoading = true
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                
+                // Get current user's profile
+                let currentProfile: UserProfile = try await SupabaseManager.shared.client
+                    .from("profiles")
+                    .select()
+                    .eq("id", value: user.id.uuidString)
+                    .single()
+                    .execute()
+                    .value
+                
+                // Fetch profiles based on gender matching rules
+                let response: [UserProfile] = try await SupabaseManager.shared.client
+                    .from("profiles")
+                    .select()
+                    .eq("gender", value: currentProfile.gender.rawValue)
+                    .neq("id", value: user.id.uuidString)
+                    .execute()
+                    .value
+                
+                await MainActor.run {
+                    self.profiles = response
+                    self.isLoading = false
+                }
+            } catch {
+                print("Error loading profiles: \(error)")
+                await MainActor.run {
+                    self.isLoading = false
+                }
+            }
+        }
+    }
+    
+    func handleSwipe(_ width: CGFloat) {
+        if abs(width) > 100 {
+            if width > 0 {
+                like()
+            } else {
+                pass()
+            }
+        }
+        withAnimation {
+            dragOffset = .zero
+        }
+    }
+    
+    func like() {
+        guard let current = currentProfile else { return }
+        
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                
+                // Check if match already exists
+                let existingMatches: [Match] = try await SupabaseManager.shared.client
+                    .from("matches")
+                    .select()
+                    .or("user1_id.eq.\(user.id.uuidString),user2_id.eq.\(user.id.uuidString)")
+                    .or("user1_id.eq.\(current.id.uuidString),user2_id.eq.\(current.id.uuidString)")
+                    .execute()
+                    .value
+                
+                if existingMatches.isEmpty {
+                    // Create new match
+                    let match: [String: Any] = [
+                        "user1_id": min(user.id.uuidString, current.id.uuidString),
+                        "user2_id": max(user.id.uuidString, current.id.uuidString),
+                        "user1_liked": user.id.uuidString < current.id.uuidString,
+                        "user2_liked": user.id.uuidString > current.id.uuidString
+                    ]
+                    
+                    try await SupabaseManager.shared.client
+                        .from("matches")
+                        .insert(match)
+                        .execute()
+                }
+            } catch {
+                print("Error creating match: \(error)")
+            }
+        }
+        
+        nextProfile()
+    }
+    
+    func pass() {
+        nextProfile()
+    }
+    
+    func nextProfile() {
+        withAnimation {
+            currentIndex += 1
+            dragOffset = .zero
+        }
+    }
+}
+
+struct ProfileCard: View {
+    let profile: UserProfile
+    @State private var currentPhotoIndex = 0
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Photo carousel placeholder
+            ZStack {
+                RoundedRectangle(cornerRadius: 20)
+                    .fill(LinearGradient(
+                        gradient: Gradient(colors: [Color.mintGreen.opacity(0.3), Color.mintGreen.opacity(0.6)]),
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ))
+                    .frame(height: 400)
+                
+                Image(systemName: "person.circle.fill")
+                    .font(.system(size: 100))
+                    .foregroundColor(.white.opacity(0.7))
+            }
+            
+            VStack(alignment: .leading, spacing: 10) {
+                Text(profile.displayName)
+                    .font(.title)
+                    .fontWeight(.bold)
+                
+                if let bio = profile.bio {
+                    Text(bio)
+                        .font(.body)
+                        .foregroundColor(.secondary)
+                        .lineLimit(3)
+                }
+                
+                HStack {
+                    if let childAge = profile.childAge {
+                        Label("\(childAge) months", systemImage: "figure.child")
+                            .font(.caption)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.mintGreen.opacity(0.2))
+                            .cornerRadius(15)
+                    }
+                }
+                
+                // Social links
+                HStack(spacing: 15) {
+                    if let instagram = profile.instagramHandle, !instagram.isEmpty {
+                        Image(systemName: "camera.fill")
+                            .foregroundColor(.mintGreen)
+                    }
+                    if let linkedin = profile.linkedinUrl, !linkedin.isEmpty {
+                        Image(systemName: "briefcase.fill")
+                            .foregroundColor(.mintGreen)
+                    }
+                    if let discord = profile.discordUsername, !discord.isEmpty {
+                        Image(systemName: "message.fill")
+                            .foregroundColor(.mintGreen)
+                    }
+                }
+            }
+            .padding()
+        }
+        .background(Color.white)
+        .cornerRadius(20)
+        .shadow(radius: 10)
+    }
+}
+
+// MARK: - Matches View
+struct MatchesView: View {
+    @StateObject private var viewModel = MatchesViewModel()
+    
+    var body: some View {
+        NavigationView {
+            List {
+                ForEach(viewModel.matches) { match in
+                    NavigationLink(destination: ChatView(match: match)) {
+                        MatchRow(match: match)
+                    }
+                }
+            }
+            .navigationTitle("Matches")
+            .refreshable {
+                await viewModel.loadMatches()
+            }
+        }
+        .onAppear {
+            Task {
+                await viewModel.loadMatches()
+            }
+        }
+    }
+}
+
+class MatchesViewModel: ObservableObject {
+    @Published var matches: [Match] = []
+    
+    @MainActor
+    func loadMatches() async {
+        do {
+            let user = try await SupabaseManager.shared.client.auth.session.user
+            
+            let response: [Match] = try await SupabaseManager.shared.client
+                .from("matches")
+                .select()
+                .eq("matched", value: true)
+                .or("user1_id.eq.\(user.id.uuidString),user2_id.eq.\(user.id.uuidString)")
+                .execute()
+                .value
+            
+            self.matches = response
+        } catch {
+            print("Error loading matches: \(error)")
+        }
+    }
+}
+
+struct MatchRow: View {
+    let match: Match
+    
+    var body: some View {
+        HStack {
+            Circle()
+                .fill(Color.mintGreen.opacity(0.3))
+                .frame(width: 50, height: 50)
+                .overlay(
+                    Image(systemName: "person.fill")
+                        .foregroundColor(.mintGreen)
+                )
+            
+            VStack(alignment: .leading) {
+                Text("Match")
+                    .font(.headline)
+                if let matchedAt = match.matchedAt {
+                    Text(matchedAt, style: .date)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            
+            Spacer()
+        }
+        .padding(.vertical, 5)
+    }
+}
+
+// MARK: - Chat View
+struct ChatView: View {
+    let match: Match
+    @StateObject private var viewModel: ChatViewModel
+    @State private var messageText = ""
+    
+    init(match: Match) {
+        self.match = match
+        _viewModel = StateObject(wrappedValue: ChatViewModel(matchId: match.id))
+    }
+    
+    var body: some View {
+        VStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack {
+                        ForEach(viewModel.messages) { message in
+                            MessageBubble(message: message, isCurrentUser: message.senderId.uuidString == viewModel.currentUserId)
+                                .id(message.id)
+                        }
+                    }
+                    .padding()
+                }
+                .onChange(of: viewModel.messages.count) { _, _ in
+                    if let lastMessage = viewModel.messages.last {
+                        withAnimation {
+                            proxy.scrollTo(lastMessage.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            
+            HStack {
+                TextField("Type a message...", text: $messageText)
+                    .textFieldStyle(.roundedBorder)
+                
+                Button(action: sendMessage) {
+                    Image(systemName: "paperplane.fill")
+                        .foregroundColor(.mintGreen)
+                        .font(.title3)
+                }
+                .disabled(messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding()
+        }
+        .navigationTitle("Chat")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            viewModel.subscribeToMessages()
+        }
+        .onDisappear {
+            viewModel.unsubscribe()
+        }
+    }
+    
+    func sendMessage() {
+        let text = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        
+        viewModel.sendMessage(text)
+        messageText = ""
+    }
+}
+
+class ChatViewModel: ObservableObject {
+    @Published var messages: [Message] = []
+    let matchId: UUID
+    var currentUserId: String = ""
+    private var channel: RealtimeChannel?
+    
+    init(matchId: UUID) {
+        self.matchId = matchId
+        loadCurrentUser()
+        loadMessages()
+    }
+    
+    func loadCurrentUser() {
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                await MainActor.run {
+                    self.currentUserId = user.id.uuidString
+                }
+            } catch {
+                print("Error loading current user: \(error)")
+            }
+        }
+    }
+    
+    func loadMessages() {
+        Task {
+            do {
+                let response: [Message] = try await SupabaseManager.shared.client
+                    .from("messages")
+                    .select()
+                    .eq("match_id", value: matchId.uuidString)
+                    .order("created_at", ascending: true)
+                    .execute()
+                    .value
+                
+                await MainActor.run {
+                    self.messages = response
+                }
+            } catch {
+                print("Error loading messages: \(error)")
+            }
+        }
+    }
+    
+    func subscribeToMessages() {
+        channel = SupabaseManager.shared.client.channel("messages:\(matchId.uuidString)")
+        
+        channel?.on("postgres_changes", filter: ChannelFilter(event: "INSERT", schema: "public", table: "messages", filter: "match_id=eq.\(matchId.uuidString)")) { payload in
+            // Handle new message
+            Task {
+                await self.loadMessages()
+            }
+        }
+        
+        channel?.subscribe()
+    }
+    
+    func unsubscribe() {
+        channel?.unsubscribe()
+    }
+    
+    func sendMessage(_ content: String) {
+        Task {
+            do {
+                let message: [String: Any] = [
+                    "match_id": matchId.uuidString,
+                    "sender_id": currentUserId,
+                    "content": content,
+                    "read": false
+                ]
+                
+                try await SupabaseManager.shared.client
+                    .from("messages")
+                    .insert(message)
+                    .execute()
+            } catch {
+                print("Error sending message: \(error)")
+            }
+        }
+    }
+}
+
+struct MessageBubble: View {
+    let message: Message
+    let isCurrentUser: Bool
+    
+    var body: some View {
+        HStack {
+            if isCurrentUser { Spacer() }
+            
+            Text(message.content)
+                .padding(12)
+                .background(isCurrentUser ? Color.mintGreen : Color.gray.opacity(0.2))
+                .foregroundColor(isCurrentUser ? .white : .primary)
+                .cornerRadius(15)
+                .frame(maxWidth: 250, alignment: isCurrentUser ? .trailing : .leading)
+            
+            if !isCurrentUser { Spacer() }
+        }
+    }
+}
+
+// MARK: - Activities Placeholder View
+struct ActivitiesPlaceholderView: View {
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 20) {
+                Image(systemName: "calendar.badge.plus")
+                    .font(.system(size: 80))
+                    .foregroundColor(.mintGreen)
+                
+                Text("Activities Coming Soon")
+                    .font(.title)
+                    .fontWeight(.bold)
+                
+                Text("Plan activities with your matches")
+                    .font(.body)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding()
+            .navigationTitle("Activities")
+        }
+    }
+}
+
+// MARK: - Profile View
+struct ProfileView: View {
+    @EnvironmentObject var appState: AppState
+    @State private var showSettings = false
+    @State private var showGDPROptions = false
+    
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    if let user = appState.currentUser {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(user.displayName)
+                                .font(.title2)
+                                .fontWeight(.bold)
+                            if let bio = user.bio {
+                                Text(bio)
+                                    .font(.body)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical)
+                    }
+                }
+                
+                Section("Preferences") {
+                    NavigationLink(destination: Text("Edit Profile")) {
+                        Label("Edit Profile", systemImage: "person.fill")
+                    }
+                    
+                    Toggle("Dark Mode", isOn: $appState.isDarkMode)
+                        .tint(.mintGreen)
+                }
+                
+                Section("Privacy") {
+                    Button(action: { showGDPROptions = true }) {
+                        Label("GDPR Options", systemImage: "hand.raised.fill")
+                    }
+                }
+                
+                Section {
+                    Button(action: signOut) {
+                        Label("Sign Out", systemImage: "arrow.right.square")
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+            .navigationTitle("Profile")
+        }
+        .sheet(isPresented: $showGDPROptions) {
+            GDPROptionsView()
+        }
+    }
+    
+    func signOut() {
+        Task {
+            do {
+                try await SupabaseManager.shared.client.auth.signOut()
+                await MainActor.run {
+                    appState.isAuthenticated = false
+                    appState.currentUser = nil
+                }
+            } catch {
+                print("Error signing out: \(error)")
+            }
+        }
+    }
+}
+
+// MARK: - GDPR Options View
+struct GDPROptionsView: View {
+    @Environment(\.dismiss) var dismiss
+    @State private var showExportConfirmation = false
+    @State private var showDeleteConfirmation = false
+    @State private var isProcessing = false
+    
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Text("In compliance with GDPR, you have the right to access, export, and delete your personal data.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                
+                Section("Your Data Rights") {
+                    Button(action: { showExportConfirmation = true }) {
+                        Label("Export My Data", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(isProcessing)
+                    
+                    Button(action: { showDeleteConfirmation = true }) {
+                        Label("Delete My Account", systemImage: "trash")
+                            .foregroundColor(.red)
+                    }
+                    .disabled(isProcessing)
+                }
+            }
+            .navigationTitle("GDPR Options")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .alert("Export Data", isPresented: $showExportConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Export") {
+                exportData()
+            }
+        } message: {
+            Text("Your data will be prepared and sent to your registered email address within 24 hours.")
+        }
+        .alert("Delete Account", isPresented: $showDeleteConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                deleteAccount()
+            }
+        } message: {
+            Text("This action cannot be undone. All your data will be permanently deleted.")
+        }
+    }
+    
+    func exportData() {
+        isProcessing = true
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                let request: [String: Any] = [
+                    "user_id": user.id.uuidString,
+                    "status": "pending"
+                ]
+                
+                try await SupabaseManager.shared.client
+                    .from("data_export_requests")
+                    .insert(request)
+                    .execute()
+                
+                await MainActor.run {
+                    isProcessing = false
+                    dismiss()
+                }
+            } catch {
+                print("Error requesting data export: \(error)")
+                await MainActor.run {
+                    isProcessing = false
+                }
+            }
+        }
+    }
+    
+    func deleteAccount() {
+        isProcessing = true
+        Task {
+            do {
+                let user = try await SupabaseManager.shared.client.auth.session.user
+                
+                // Delete profile (cascade will handle related data)
+                try await SupabaseManager.shared.client
+                    .from("profiles")
+                    .delete()
+                    .eq("id", value: user.id.uuidString)
+                    .execute()
+                
+                // Delete auth user
+                try await SupabaseManager.shared.client.auth.admin.deleteUser(id: user.id.uuidString)
+                
+                await MainActor.run {
+                    isProcessing = false
+                    dismiss()
+                }
+            } catch {
+                print("Error deleting account: \(error)")
+                await MainActor.run {
+                    isProcessing = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Helper Views and Extensions
+
+// Flow Layout for Interest Chips
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+    
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let result = FlowResult(
+            in: proposal.replacingUnspecifiedDimensions().width,
+            subviews: subviews,
+            spacing: spacing
+        )
+        return result.size
+    }
+    
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = FlowResult(
+            in: bounds.width,
+            subviews: subviews,
+            spacing: spacing
+        )
+        for (index, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX + result.frames[index].minX, y: bounds.minY + result.frames[index].minY), proposal: .unspecified)
+        }
+    }
+    
+    struct FlowResult {
+        var frames: [CGRect] = []
+        var size: CGSize = .zero
+        
+        init(in maxWidth: CGFloat, subviews: Subviews, spacing: CGFloat) {
+            var currentX: CGFloat = 0
+            var currentY: CGFloat = 0
+            var lineHeight: CGFloat = 0
+            
+            for subview in subviews {
+                let size = subview.sizeThatFits(.unspecified)
+                
+                if currentX + size.width > maxWidth && currentX > 0 {
+                    currentX = 0
+                    currentY += lineHeight + spacing
+                    lineHeight = 0
+                }
+                
+                frames.append(CGRect(x: currentX, y: currentY, width: size.width, height: size.height))
+                lineHeight = max(lineHeight, size.height)
+                currentX += size.width + spacing
+            }
+            
+            self.size = CGSize(width: maxWidth, height: currentY + lineHeight)
+        }
+    }
+}
+
+// Image Picker for Photos
+struct ImagePicker: UIViewControllerRepresentable {
+    @Binding var images: [UIImage]
+    @Environment(\.dismiss) var dismiss
+    
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.delegate = context.coordinator
+        picker.sourceType = .photoLibrary
+        return picker
+    }
+    
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+    
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+    
+    class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: ImagePicker
+        
+        init(_ parent: ImagePicker) {
+            self.parent = parent
+        }
+        
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey : Any]) {
+            if let image = info[.originalImage] as? UIImage {
+                if parent.images.count < 5 {
+                    parent.images.append(image)
+                }
+            }
+            parent.dismiss()
+        }
+        
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.dismiss()
+        }
+    }
+}
+
+// MARK: - Notification Manager
+class NotificationManager {
+    static let shared = NotificationManager()
+    
+    func sendMatchNotification(matchName: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "New Match! 🎉"
+        content.body = "You matched with \(matchName)!"
+        content.sound = .default
+        
+        let request = UNNotificationRequest(
+            identifier: UUID().uuidString,
+            content: content,
+            trigger: nil
+        )
+        
+        UNUserNotificationCenter.current().add(request)
+    }
+    
+    func sendMessageNotification(from sender: String, preview: String) {
+        let content = UNMutableNotificationContent()
+        content.title = sender
+        content.body = preview
+        content.sound = .default
+        
+        let request = UNNotificationRequest(
+            identifier: UUID().uuidString,
+            content: content,
+            trigger: nil
+        )
+        
+        UNUserNotificationCenter.current().add(request)
+    }
+}
+
+// MARK: - Additional Setup Instructions
+
+/*
+ ADDITIONAL CONFIGURATION STEPS:
+ 
+ 1. CONFIGURE SUPABASE:
+    a. Go to your Supabase project dashboard
+    b. Navigate to Authentication → URL Configuration
+    c. Add redirect URL: yourapp://callback
+    d. Enable Email provider in Authentication → Providers
+ 
+ 2. CONFIGURE INFO.PLIST:
+    Add the following keys to Info.plist:
+    
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.yourcompany.parentconnect</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>parentconnect</string>
+            </array>
+        </dict>
+    </array>
+    
+ 3. STORAGE BUCKETS IN SUPABASE:
+    Run in Supabase Dashboard → Storage:
+    
+    a. Create "profile-photos" bucket:
+       - Make it public
+       - Set file size limit to 5MB
+       - Allowed MIME types: image/jpeg, image/png, image/heic
+    
+    b. Create "user-data-exports" bucket:
+       - Keep it private
+       - Set file size limit to 100MB
+    
+ 4. RLS POLICIES FOR STORAGE:
+    Run in SQL Editor:
+    
+    -- Allow users to upload their own photos
+    CREATE POLICY "Users can upload own photos"
+    ON storage.objects FOR INSERT
+    WITH CHECK (
+        bucket_id = 'profile-photos' AND
+        auth.uid()::text = (storage.foldername(name))[1]
+    );
+    
+    -- Allow users to view all profile photos
+    CREATE POLICY "Profile photos are publicly accessible"
+    ON storage.objects FOR SELECT
+    USING (bucket_id = 'profile-photos');
+    
+    -- Allow users to delete own photos
+    CREATE POLICY "Users can delete own photos"
+    ON storage.objects FOR DELETE
+    USING (
+        bucket_id = 'profile-photos' AND
+        auth.uid()::text = (storage.foldername(name))[1]
+    );
+    
+ 5. EDGE FUNCTIONS (Optional - for GDPR export):
+    Create an Edge Function to handle data exports:
+    
+    supabase functions new export-user-data
+    
+    Then deploy the function that:
+    - Collects all user data
+    - Creates a JSON/CSV export
+    - Uploads to user-data-exports bucket
+    - Updates data_export_requests table
+    - Sends email with download link
+    
+ 6. ENABLE REALTIME:
+    In Supabase Dashboard → Database → Replication:
+    - Enable replication for 'messages' table
+    - Enable replication for 'matches' table
+    
+ 7. CREATE DATABASE INDEXES (if not already created):
+    These are already in the schema above, but verify:
+    - idx_profiles_location (GIST index on location)
+    - idx_matches_users (on user1_id, user2_id)
+    - idx_messages_match (on match_id, created_at)
+    
+ 8. CONFIGURE PUSH NOTIFICATIONS:
+    a. In Apple Developer Portal:
+       - Create an APNs key
+       - Download the .p8 file
+    
+    b. In Supabase Dashboard:
+       - Go to Project Settings → API
+       - Configure Push Notifications with your APNs credentials
+    
+ 9. ENVIRONMENT VARIABLES:
+    Create a Config.swift file:
+    
+    struct Config {
+        static let supabaseURL = "YOUR_SUPABASE_URL"
+        static let supabaseAnonKey = "YOUR_SUPABASE_ANON_KEY"
+    }
+    
+    Then update SupabaseManager to use these values.
+    
+ 10. IMPLEMENT PHOTO UPLOAD:
+     Add this function to complete photo upload functionality:
+*/
+
+extension SupabaseManager {
+    func uploadProfilePhoto(userId: UUID, image: UIImage, order: Int) async throws -> String {
+        guard let imageData = image.jpegData(compressionQuality: 0.7) else {
+            throw NSError(domain: "ImageError", code: -1, userInfo: [NSLocalizedDescriptionKey: "Could not convert image to data"])
+        }
+        
+        let fileName = "\(userId.uuidString)/photo_\(order).jpg"
+        
+        try await client.storage
+            .from("profile-photos")
+            .upload(
+                path: fileName,
+                file: imageData,
+                options: FileOptions(contentType: "image/jpeg")
+            )
+        
+        let publicURL = try client.storage
+            .from("profile-photos")
+            .getPublicURL(path: fileName)
+        
+        return publicURL.absoluteString
+    }
+    
+    func deleteProfilePhoto(userId: UUID, order: Int) async throws {
+        let fileName = "\(userId.uuidString)/photo_\(order).jpg"
+        
+        try await client.storage
+            .from("profile-photos")
+            .remove(paths: [fileName])
+    }
+}
+
+/*
+ 11. IMPLEMENT LOCATION-BASED SEARCH:
+     Add this query builder for proximity search:
+*/
+
+extension SupabaseManager {
+    func findNearbyProfiles(
+        userLocation: LocationPoint,
+        radiusKm: Int,
+        gender: Gender,
+        excludeUserId: UUID
+    ) async throws -> [UserProfile] {
+        // Use PostGIS ST_DWithin for radius search
+        let query = """
+        SELECT *
+        FROM profiles
+        WHERE gender = '\(gender.rawValue)'
+        AND id != '\(excludeUserId.uuidString)'
+        AND ST_DWithin(
+            location::geography,
+            ST_SetSRID(ST_MakePoint(\(userLocation.longitude), \(userLocation.latitude)), 4326)::geography,
+            \(radiusKm * 1000)
+        )
+        ORDER BY ST_Distance(
+            location::geography,
+            ST_SetSRID(ST_MakePoint(\(userLocation.longitude), \(userLocation.latitude)), 4326)::geography
+        )
+        LIMIT 50
+        """
+        
+        // Execute raw query
+        let response: [UserProfile] = try await client
+            .rpc("get_nearby_profiles", params: ["user_lat": userLocation.latitude, "user_lng": userLocation.longitude, "radius_km": radiusKm, "user_gender": gender.rawValue, "exclude_user": excludeUserId.uuidString])
+            .execute()
+            .value
+        
+        return response
+    }
+}
+
+/*
+ 12. CREATE POSTGRES FUNCTION FOR NEARBY PROFILES:
+     Run this in Supabase SQL Editor:
+*/
+
+-- CREATE OR REPLACE FUNCTION get_nearby_profiles(
+--     user_lat FLOAT,
+--     user_lng FLOAT,
+--     radius_km INT,
+--     user_gender TEXT,
+--     exclude_user UUID
+-- )
+-- RETURNS TABLE (
+--     id UUID,
+--     email TEXT,
+--     display_name TEXT,
+--     bio TEXT,
+--     gender TEXT,
+--     child_age INTEGER,
+--     child_gender TEXT,
+--     location GEOGRAPHY,
+--     search_radius INTEGER,
+--     radius_enabled BOOLEAN,
+--     instagram_handle TEXT,
+--     linkedin_url TEXT,
+--     discord_username TEXT,
+--     created_at TIMESTAMPTZ,
+--     updated_at TIMESTAMPTZ,
+--     distance_km FLOAT
+-- )
+-- LANGUAGE plpgsql
+-- SECURITY DEFINER
+-- AS $
+-- BEGIN
+--     RETURN QUERY
+--     SELECT 
+--         p.*,
+--         ST_Distance(
+--             p.location::geography,
+--             ST_SetSRID(ST_MakePoint(user_lng, user_lat), 4326)::geography
+--         ) / 1000 as distance_km
+--     FROM profiles p
+--     WHERE p.gender = user_gender
+--     AND p.id != exclude_user
+--     AND ST_DWithin(
+--         p.location::geography,
+--         ST_SetSRID(ST_MakePoint(user_lng, user_lat), 4326)::geography,
+--         radius_km * 1000
+--     )
+--     ORDER BY distance_km
+--     LIMIT 50;
+-- END;
+-- $;
+
+/*
+ 13. TESTING CHECKLIST:
+     ☐ Test user registration and email verification
+     ☐ Test location permission flow
+     ☐ Test notification permission flow
+     ☐ Test profile creation with all fields
+     ☐ Test photo upload (max 5 photos)
+     ☐ Test interest selection (exactly 5)
+     ☐ Test gender-based matching (same gender only)
+     ☐ Test radius-based discovery
+     ☐ Test unlimited radius mode
+     ☐ Test like/pass functionality
+     ☐ Test match creation and notification
+     ☐ Test real-time chat
+     ☐ Test message notifications
+     ☐ Test social profile links
+     ☐ Test GDPR data export request
+     ☐ Test account deletion
+     ☐ Test dark mode
+     ☐ Test app in Norwegian language settings
+     
+ 14. LOCALIZATION (Optional):
+     To add Norwegian language support:
+     a. Add Localizable.strings file
+     b. Add Norwegian translations
+     c. Update all Text() views to use NSLocalizedString
+     
+ 15. APP STORE REQUIREMENTS:
+     ☐ Create App Icon (1024x1024)
+     ☐ Create Screenshots for all device sizes
+     ☐ Write App Description (mention GDPR compliance)
+     ☐ Add Privacy Policy URL
+     ☐ Add Terms of Service URL
+     ☐ Configure App Store Connect
+     ☐ Submit for review
+     
+ 16. SECURITY CONSIDERATIONS:
+     ☐ Never commit Supabase keys to git
+     ☐ Use environment variables for sensitive data
+     ☐ Enable RLS on all tables
+     ☐ Implement rate limiting on API calls
+     ☐ Add content moderation for user-generated content
+     ☐ Implement user reporting system
+     ☐ Add email verification requirement
+     ☐ Implement account suspension system
+     
+ 17. PERFORMANCE OPTIMIZATIONS:
+     ☐ Cache profile images locally
+     ☐ Implement pagination for matches list
+     ☐ Lazy load images in discover view
+     ☐ Optimize database queries with proper indexes
+     ☐ Implement message batching for chat
+     ☐ Use SwiftUI lazy loading for long lists
+     
+ 18. FUTURE FEATURES (Placeholders ready):
+     ☐ Activities feature - plan meetups
+     ☐ Group chats for multiple matched parents
+     ☐ Calendar integration for scheduling
+     ☐ In-app event creation and RSVPs
+     ☐ Photo verification to prevent fake profiles
+     ☐ Video chat integration
+     ☐ Parent resources and articles
+     ☐ Community forums by location
+     
+ 19. MONITORING AND ANALYTICS:
+     Consider adding:
+     ☐ Firebase Analytics for user behavior
+     ☐ Crashlytics for crash reporting
+     ☐ Supabase Edge Functions for custom analytics
+     ☐ User feedback system
+     
+ 20. LEGAL COMPLIANCE:
+     ☐ Privacy Policy (GDPR compliant)
+     ☐ Terms of Service
+     ☐ Cookie Policy
+     ☐ Data Processing Agreement
+     ☐ User Consent Forms
+     ☐ Age Verification (18+)
+     ☐ Content Guidelines
+     ☐ Community Standards
+*/
+
+// MARK: - End of Implementation
+
+/*
+ FINAL NOTES:
+ 
+ 1. Replace "YOUR_SUPABASE_URL" and "YOUR_SUPABASE_ANON_KEY" with your actual Supabase credentials
+ 
+ 2. The app enforces same-gender matching in the discover logic
+ 
+ 3. Photos are limited to 5 and should only be of adults (enforcement through moderation)
+ 
+ 4. The mint green color scheme (#A3DEC7) is used throughout with dark mode support
+ 
+ 5. Location is used for proximity-based discovery
+ 
+ 6. Real-time chat is implemented using Supabase Realtime
+ 
+ 7. GDPR compliance features included: data export and account deletion
+ 
+ 8. Placeholder for activities feature is included in the tab bar
+ 
+ 9. All database schemas and RLS policies are included in the SQL section
+ 
+ 10. The app supports both light and dark mode
+ 
+ DEPLOYMENT STEPS:
+ 1. Set up Supabase project
+ 2. Run all SQL commands in Supabase SQL Editor
+ 3. Configure storage buckets
+ 4. Update Supabase credentials in code
+ 5. Test thoroughly on physical device
+ 6. Submit to App Store
+ 
+ For production, consider implementing:
+ - Proper error handling and user feedback
+ - Loading states for all async operations
+ - Image caching and optimization
+ - Offline support
+ - Analytics and monitoring
+ - A/B testing capabilities
+ - Push notification management
+ - User blocking and reporting
+ - Content moderation tools
+ */
